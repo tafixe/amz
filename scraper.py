@@ -1590,7 +1590,10 @@ def _dez_page_promos(sess, base: str) -> list:
             d = lambda k: re.sub(r"^\$D", "", o.get(k) or "")
             promos[o["id"]] = {"title": o.get("title", ""), "store": o.get("store", ""),
                                "productId": o.get("productId", "") if o.get("productIdKind") == "ASIN" else "",
-                               "currentPrice": o.get("currentPrice"), "coupon": o.get("couponCode") or "",
+                               "currentPrice": o.get("currentPrice"),
+                               # couponCode (one string) became couponCodes (a list)
+                               "coupon": o.get("couponCode") or next(
+                                   (c for c in (o.get("couponCodes") or []) if isinstance(c, str) and c.strip()), ""),
                                "promoLink": o.get("affiliateLink") or "",
                                "updatedAt": d("createdAt"), "promoDay": d("updatedAt")}
         if not found:
