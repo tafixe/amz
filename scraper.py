@@ -275,7 +275,7 @@ def resolve_amazon_link(raw_url: str, keep_other: bool = False) -> dict | None:
         try:
             resp = requests.get(raw_url, headers=_BROWSER_HEADERS, timeout=30, allow_redirects=True)
             final_url = resp.url
-        except requests.RequestException as e:
+        except (requests.RequestException, UnicodeError) as e:   # a non-UTF-8 redirect once crashed the run
             log.warning("Could not expand Amazon short link %s: %s", raw_url, e)
             return None
 
@@ -2928,9 +2928,13 @@ def scrape_amazon_links():
             tabs_left = len(TAB_ROWS) - i
             fair = [max(1, price_budget[0] // tabs_left), price_budget[0]]
             slice_cap = fair[0]
-        last = scan_amazon_list(channels, web_pages, state_key, cleared, items_fn,
-                                exclude, by_date, name_map, keepa_tried, low_cache, all_asins,
-                                fair, banned, top_rank, cupo_now)
+        try:
+            last = scan_amazon_list(channels, web_pages, state_key, cleared, items_fn,
+                                    exclude, by_date, name_map, keepa_tried, low_cache, all_asins,
+                                    fair, banned, top_rank, cupo_now)
+        except Exception as e:   # one broken source must never stop the other tabs
+            log.exception("[%s] tab failed: %s", state_key, e)
+            continue
         if price_budget and fair is not None:
             price_budget[0] -= slice_cap - fair[0]   # only what this tab spent
         results[state_key] = last
