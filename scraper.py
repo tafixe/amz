@@ -602,7 +602,7 @@ def tab_source_names() -> dict:
     return {k: _src_host(v) for k, v in m.items() if v}
 # The only tabs that also list other stores' deals; every other tab stays Amazon-only.
 OTHER_STORE_TABS = {"data/amazon_links.json", "data/descontos.json", "data/dez.json",
-                    "data/nas.json", "data/dib.json"}
+                    "data/nas.json", "data/dib.json", "data/bc.json"}
 # ...except these stores (and anything reached through an Awin link), which every
 # tab shows, each with its own coloured dot.
 FEATURED_SHOPS = {"Worten", "AliExpress", "PCComponentes", "Prozis"}
@@ -2691,10 +2691,23 @@ BC_KEY = "data/bc.json"
 BC_MAP_KEY = "data/bc_map.json"
 BC_HOURS = int(os.environ.get("BC_HOURS", "48"))
 BC_RESOLVE_MAX = int(os.environ.get("BC_RESOLVE_MAX", "15"))
-BC_PAGES = int(os.environ.get("BC_PAGES", "2"))
+BC_PAGES = int(os.environ.get("BC_PAGES", "3"))
+
+
+def _bc_go(sess, base: str, key: str, ref: str) -> str:
+    """The site's 'go to store' interstitial prints the destination URL (read
+    with a Referer; the store itself is never opened). '' when not found."""
+    t = sess.get(f"{base}/?gp_ir_para={key}", timeout=30, headers={"Referer": ref or base + "/"}).text
+    m = re.search(r'location\.href\s*=\s*"([^"]+)"', t)
+    return m.group(1).replace("\\/", "/") if m else ""
 
 
 def get_bc_items() -> list:
+    """Every store the site posts: Amazon deals become ASIN rows, the rest
+    store rows badged with the store name (featured stores also feed their
+    own tabs). The Amazon ASIN comes from the deal image file name; other
+    links from the interstitial (a few per run, cached), meanwhile the row
+    opens the site's own 'go to store' link."""
     try:
         cfg = json.loads(os.environ.get("BC_JSON", "") or "{}")
     except ValueError:
@@ -2702,14 +2715,15 @@ def get_bc_items() -> list:
     base = (cfg.get("base") or "").rstrip("/")
     if not base:
         return []
+    amz_store = int(cfg.get("store") or 0)
     sess = requests.Session()
     sess.headers.update(_BROWSER_HEADERS)
-    deals, img = [], {}
+    deals, img, shops = [], {}, {}
     try:
-        for page in range(1, BC_PAGES + 1):   # the store posts ~500 a day: 100 per page
+        for page in range(1, BC_PAGES + 1):
             got = sess.get(f"{base}/wp-json/wp/v2/deal", timeout=40, params={
-                "gp_loja": cfg.get("store", ""), "per_page": 100, "page": page,
-                "_fields": "id,date_gmt,title,link,featured_media"}).json()
+                "per_page": 100, "page": page,
+                "_fields": "id,date_gmt,title,link,featured_media,gp_loja"}).json()
             if not isinstance(got, list) or not got:
                 break
             deals += got
@@ -2717,41 +2731,67 @@ def get_bc_items() -> list:
             media = sess.get(f"{base}/wp-json/wp/v2/media", timeout=40, params={
                 "include": ids, "per_page": 100, "_fields": "id,source_url"}).json() if ids else []
             img.update({m.get("id"): m.get("source_url", "") for m in media if isinstance(m, dict)})
-    except (requests.RequestException, ValueError, TypeError, KeyError) as e:
+            sids = {str(x) for d in got for x in (d.get("gp_loja") or [])} - {str(k) for k in shops}
+            if sids:
+                for t in sess.get(f"{base}/wp-json/wp/v2/gp_loja", timeout=40, params={
+                        "include": ",".join(sids), "per_page": 100, "_fields": "id,name,slug"}).json():
+                    shops[t.get("id")] = (html.unescape(t.get("name") or ""), t.get("slug") or "")
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as e:
         log.warning("bc: %s", e)
         if not deals:
             return []
     bmap = r2_get_amazon_links(BC_MAP_KEY).get("m") or {}
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=BC_HOURS)).isoformat()
-    out, resolved = [], 0
-    for d in deals if isinstance(deals, list) else []:
+    out, resolved, others = [], 0, 0
+    for d in deals:
         date = (d.get("date_gmt") or "") + "+00:00"
         if date < cutoff:
             continue
         key = str(d.get("id"))
-        asin = bmap.get(key, "")
-        if not asin:
-            m = re.search(r"/([a-z0-9]{10})(?:-\d+)*(?:-\d+x\d+)?\.\w+$", img.get(d.get("featured_media"), ""))
-            if m and m.group(1).startswith("b0"):
-                asin = m.group(1).upper()
-            elif key not in bmap and resolved < BC_RESOLVE_MAX:
-                resolved += 1
-                try:
-                    t = sess.get(f"{base}/?gp_ir_para={key}", timeout=30,
-                                 headers={"Referer": d.get("link") or base + "/"}).text
-                    am = re.search(r"amazon\.[a-z.]+\\?/(?:[^\"\s]*?\\?/)?dp\\?/([A-Z0-9]{10})", t)
-                    asin = am.group(1) if am else ""
-                except requests.RequestException as e:
-                    log.warning("bc go: %s", e)
-                    continue
-            bmap[key] = asin
-        if asin:
-            title = _clean_name(html.unescape((d.get("title") or {}).get("rendered", "")))
-            out.append((f"https://www.amazon.es/dp/{asin}", date, extract_coupon_code(title), False, title))
-    if len(bmap) > 5000:
-        bmap = dict(list(bmap.items())[-5000:])
+        title = _clean_name(html.unescape((d.get("title") or {}).get("rendered", "")))
+        coupon = extract_coupon_code(title)
+        sid = (d.get("gp_loja") or [None])[0]
+        if sid == amz_store:
+            asin = bmap.get(key, "")
+            if not asin:
+                m = re.search(r"/([a-z0-9]{10})(?:-\d+)*(?:-\d+x\d+)?\.\w+$", img.get(d.get("featured_media"), ""))
+                if m and m.group(1).startswith("b0"):
+                    asin = m.group(1).upper()
+                elif key not in bmap and resolved < BC_RESOLVE_MAX:
+                    resolved += 1
+                    try:
+                        am = re.search(r"amazon\.[a-z.]+/(?:[^?\s]*?/)?dp/([A-Z0-9]{10})",
+                                       _bc_go(sess, base, key, d.get("link")))
+                        asin = am.group(1) if am else ""
+                    except requests.RequestException as e:
+                        log.warning("bc go: %s", e)
+                        continue
+                bmap[key] = asin
+            if asin:
+                out.append((f"https://www.amazon.es/dp/{asin}", date, coupon, False, title))
+            continue
+        name, slug = shops.get(sid, ("", ""))
+        url = bmap.get(key, "")
+        if not url and key not in bmap and resolved < BC_RESOLVE_MAX:
+            resolved += 1
+            try:
+                url = _bc_go(sess, base, key, d.get("link"))
+                bmap[key] = url
+            except requests.RequestException as e:
+                log.warning("bc go: %s", e)
+        if not url:
+            url = f"{base}/?gp_ir_para={key}"   # opens the store through the site
+        others += 1
+        st = next((k for k, h in (("aliexpress", "aliexpress."), ("pcc", "pccomponentes."),
+                                  ("worten", "worten.pt")) if h in url), "")
+        if st:
+            store_add(st, url, date, coupon, title)   # its own tab too
+        else:
+            tab_other(name or slug or "Loja", url, date, coupon, title)
+    if len(bmap) > 8000:
+        bmap = dict(list(bmap.items())[-8000:])
     r2_put_amazon_links({"m": bmap}, BC_MAP_KEY)
-    log.info("bc: %d amazon deals (%d store pages read)", len(out), resolved)
+    log.info("bc: %d amazon deals, %d other-store deals (%d store links read)", len(out), others, resolved)
     return out
 
 
