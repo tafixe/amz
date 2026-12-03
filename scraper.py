@@ -64,7 +64,7 @@ try:
         TG_TABS[_k] = (TG_TABS.get(_k) or []) + _v if isinstance(_v, list) else _v
 except (ValueError, AttributeError, TypeError):
     pass
-TG_NEW_TABS = ("super", "erdc", "caza", "china", "cdc", "ee")
+TG_NEW_TABS = ("super", "erdc", "caza", "china", "cdc", "ee", "bp")
 
 # Extra Telegram tab ("JP"): channel names in a secret (JSON list).
 try:
@@ -2563,6 +2563,11 @@ try:
     EXTRA_FEEDS = json.loads(os.environ.get("EXTRA_FEEDS_JSON", "") or "{}")
 except ValueError:
     EXTRA_FEEDS = {}
+try:   # second, merged secret for the feeds added later (secrets can't be read back)
+    EXTRA_FEEDS.update(json.loads(os.environ.get("EXTRA_FEEDS2_JSON", "") or "{}"))
+except ValueError:
+    pass
+FEED_KEYS = ("f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9")
 _FEED_CTA = re.compile(r"^(comprar|compra|ver|aqu[ií]|amazon|link|loja|tienda|clica|haz clic|"
                        r"oferta|chollo|ir a|cons[ií]guelo|lo quiero|m[aá]s info|hoy (en|sin)|"
                        r"sin stock|pvp|precio)\b", re.I)
@@ -2677,6 +2682,79 @@ def _feed_page_posts(key: str, cfg: dict, sess) -> list:
     return out
 
 
+# BC tab: Portuguese community deals site (WordPress, custom "deal" type).
+# Only its Amazon store's deals: ids/dates/titles from the REST API, the ASIN
+# from the deal's image file name (it is the ASIN), else from the site's own
+# "go to store" interstitial (it prints the destination; Amazon is never hit).
+# Config (secret BC_JSON): {"base": site, "store": Amazon store term id}.
+BC_KEY = "data/bc.json"
+BC_MAP_KEY = "data/bc_map.json"
+BC_HOURS = int(os.environ.get("BC_HOURS", "48"))
+BC_RESOLVE_MAX = int(os.environ.get("BC_RESOLVE_MAX", "15"))
+BC_PAGES = int(os.environ.get("BC_PAGES", "2"))
+
+
+def get_bc_items() -> list:
+    try:
+        cfg = json.loads(os.environ.get("BC_JSON", "") or "{}")
+    except ValueError:
+        cfg = {}
+    base = (cfg.get("base") or "").rstrip("/")
+    if not base:
+        return []
+    sess = requests.Session()
+    sess.headers.update(_BROWSER_HEADERS)
+    deals, img = [], {}
+    try:
+        for page in range(1, BC_PAGES + 1):   # the store posts ~500 a day: 100 per page
+            got = sess.get(f"{base}/wp-json/wp/v2/deal", timeout=40, params={
+                "gp_loja": cfg.get("store", ""), "per_page": 100, "page": page,
+                "_fields": "id,date_gmt,title,link,featured_media"}).json()
+            if not isinstance(got, list) or not got:
+                break
+            deals += got
+            ids = ",".join(str(d["featured_media"]) for d in got if d.get("featured_media"))
+            media = sess.get(f"{base}/wp-json/wp/v2/media", timeout=40, params={
+                "include": ids, "per_page": 100, "_fields": "id,source_url"}).json() if ids else []
+            img.update({m.get("id"): m.get("source_url", "") for m in media if isinstance(m, dict)})
+    except (requests.RequestException, ValueError, TypeError, KeyError) as e:
+        log.warning("bc: %s", e)
+        if not deals:
+            return []
+    bmap = r2_get_amazon_links(BC_MAP_KEY).get("m") or {}
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=BC_HOURS)).isoformat()
+    out, resolved = [], 0
+    for d in deals if isinstance(deals, list) else []:
+        date = (d.get("date_gmt") or "") + "+00:00"
+        if date < cutoff:
+            continue
+        key = str(d.get("id"))
+        asin = bmap.get(key, "")
+        if not asin:
+            m = re.search(r"/([a-z0-9]{10})(?:-\d+)*(?:-\d+x\d+)?\.\w+$", img.get(d.get("featured_media"), ""))
+            if m and m.group(1).startswith("b0"):
+                asin = m.group(1).upper()
+            elif key not in bmap and resolved < BC_RESOLVE_MAX:
+                resolved += 1
+                try:
+                    t = sess.get(f"{base}/?gp_ir_para={key}", timeout=30,
+                                 headers={"Referer": d.get("link") or base + "/"}).text
+                    am = re.search(r"amazon\.[a-z.]+\\?/(?:[^\"\s]*?\\?/)?dp\\?/([A-Z0-9]{10})", t)
+                    asin = am.group(1) if am else ""
+                except requests.RequestException as e:
+                    log.warning("bc go: %s", e)
+                    continue
+            bmap[key] = asin
+        if asin:
+            title = _clean_name(html.unescape((d.get("title") or {}).get("rendered", "")))
+            out.append((f"https://www.amazon.es/dp/{asin}", date, extract_coupon_code(title), False, title))
+    if len(bmap) > 5000:
+        bmap = dict(list(bmap.items())[-5000:])
+    r2_put_amazon_links({"m": bmap}, BC_MAP_KEY)
+    log.info("bc: %d amazon deals (%d store pages read)", len(out), resolved)
+    return out
+
+
 def make_feed_provider(key: str):
     """items_fn for one configured feed tab: (amazon_url, date, coupon, low, name)."""
     def _items():
@@ -2714,8 +2792,13 @@ def make_feed_provider(key: str):
                 if (len(txt) >= 8 and not _FEED_CTA.match(txt) and not _FEED_PRICE.search(txt)
                         and len(txt) > len(names.get(href, ""))):
                     names[href] = txt
+            if not urls:   # some blogs paste the product URL as plain text
+                for href in re.findall(r"https?://[^\s<>\"']+", re.sub(r"<[^>]+>", " ", body)):
+                    href = _unwrap_redirect(href.rstrip(".,;)"))
+                    if _is_amazon_product_host(href) and href not in urls:
+                        urls.append(href)
             # a coupon in the body only belongs to the product when it is the only one
-            coupon = extract_coupon_code(body) if len(urls) == 1 else ""
+            coupon = (extract_coupon_code(body) or extract_coupon_code(title)) if len(urls) == 1 else ""
             for u in urls:
                 if u in seen:
                     continue
@@ -2819,7 +2902,7 @@ def scrape_amazon_links():
         ([], [], get_g4_items, "data/g4.json"),
         (JP_CHANNELS, [], None, "data/jp.json"),
         ([], [], get_xaxu_items, XAXU_KEY),
-    ] + [(TG_TABS[k], [], None, f"data/{k}.json") for k in TG_NEW_TABS if TG_TABS.get(k)] + [([], [], make_feed_provider(k), f"data/{k}.json") for k in ("f1", "f2", "f3", "f4", "f5", "f6")]
+    ] + [(TG_TABS[k], [], None, f"data/{k}.json") for k in TG_NEW_TABS if TG_TABS.get(k)] + [([], [], make_feed_provider(k), f"data/{k}.json") for k in FEED_KEYS] + [([], [], get_bc_items, BC_KEY)]
     _XAXU_CTX["cleared"] = cleared
     _COUPON_CTX.update(low=low_cache, names=name_map)
     for i, (channels, web_pages, items_fn, state_key) in enumerate(TAB_ROWS):
@@ -2830,9 +2913,10 @@ def scrape_amazon_links():
                                 "data/cholloes.json", "data/camel.json", "data/titas.json",
                                 "data/terapia.json", "data/dib.json", PG_KEY, "data/g4.json", "data/jp.json",
                                 XAXU_KEY, "data/super.json", "data/erdc.json", "data/caza.json", "data/china.json",
-                                "data/cdc.json", "data/ee.json", SA_KEY, COUPON_KEY,
+                                "data/cdc.json", "data/ee.json", "data/bp.json", SA_KEY, COUPON_KEY,
                                 "data/f1.json", "data/f2.json", "data/f3.json",
-                                "data/f4.json", "data/f5.json", "data/f6.json")
+                                "data/f4.json", "data/f5.json", "data/f6.json",
+                                "data/f7.json", "data/f8.json", "data/f9.json", BC_KEY)
         # TITAS: only top-1000 most-popular AND at all-time low.
         top_rank = 1000 if state_key == "data/titas.json" else None
         # Fair share of the Keepa token budget: a tab may spend at most its slice
@@ -3681,6 +3765,7 @@ const TABS = [
   { id:"china",  label:"China",      src:"/data/china.json",        kind:"tg" },
   { id:"cdc",    label:"CdC",        src:"/data/cdc.json",          kind:"tg" },
   { id:"ee",     label:"EE",         src:"/data/ee.json",           kind:"tg" },
+  { id:"bp",     label:"BP",         src:"/data/bp.json",           kind:"tg" },
   { id:"sa",     label:"SA",         src:"/data/sa.json",           kind:"tg" },
   { id:"cupoes", label:"Cupões",     src:"/data/cupoes.json",       kind:"tg" },
   { id:"f1",     label:"Blog",       src:"/data/f1.json",           kind:"tg" },
@@ -3689,6 +3774,10 @@ const TABS = [
   { id:"f4",     label:"ProRev",     src:"/data/f4.json",           kind:"tg" },
   { id:"f5",     label:"Compra",     src:"/data/f5.json",           kind:"tg" },
   { id:"f6",     label:"El",         src:"/data/f6.json",           kind:"tg" },
+  { id:"f7",     label:"CB",         src:"/data/f7.json",           kind:"tg" },
+  { id:"f8",     label:"MP",         src:"/data/f8.json",           kind:"tg" },
+  { id:"f9",     label:"CG",         src:"/data/f9.json",           kind:"tg" },
+  { id:"bc",     label:"BC",         src:"/data/bc.json",           kind:"tg" },
   { id:"bom",    label:"Bom",        src:"/data/bom.json",          kind:"tg", group:true },
   { id:"amzl",   label:"Lista Amazon", src:"/data/amzlist.json",    kind:"tg", group:true, upload:true, nomerge:true },
   { id:"alix",   label:"AliExpress", src:"/data/aliexpress.json",   kind:"tg" },
