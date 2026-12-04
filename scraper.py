@@ -287,7 +287,7 @@ def resolve_amazon_link(raw_url: str, keep_other: bool = False) -> dict | None:
             if host in parsed.netloc.lower():
                 return {"other": store, "url": re.sub(r"[?#].*$", "", final_url)
                         if store != "aliexpress" or "/item/" in final_url else final_url}
-    marketplace = _amazon_marketplace(parsed.netloc)
+    marketplace = "amazon.es"   # always the Spanish store (see the scan's self-heal)
 
     asin_match = ASIN_RE.search(parsed.path)
     if not asin_match:
@@ -3358,6 +3358,12 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
         # links went clean.
         if "?" in (resolved.get("affiliate_url") or ""):
             resolved["affiliate_url"] = resolved["affiliate_url"].split("?", 1)[0]
+        # Always the Spanish store: short links (and the US runner) often land
+        # on amazon.com / another marketplace; cached resolutions are fixed too.
+        if resolved.get("asin") and resolved.get("marketplace") != "amazon.es":
+            es = f"https://www.amazon.es/dp/{resolved['asin']}"
+            resolved.update(marketplace="amazon.es", id=f"{resolved['asin']}-amazon.es",
+                            clean_url=es, affiliate_url=es)
         # Hidden-on-open, per publication (re-published with a newer date -> back).
         _cd = raw_to_date.get(raw_url) or seen.get(resolved["affiliate_url"]) or now_iso
         if _hidden(cleared, resolved["affiliate_url"], _cd):
