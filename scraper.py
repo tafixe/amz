@@ -596,13 +596,14 @@ def tab_source_names() -> dict:
          "data/dib.json": env("DIB_URL") or SOURCES.get("dib_url"),
          "data/g4.json": SOURCES.get("g4_feed") or env("G4_FEED"), "data/xaxu.json": env("XAXU_URL"),
          "data/bom.json": env("BOM_URL") or SOURCES.get("bom_url"),
-         "data/pg.json": _pg_cfg().get("base"), "data/sa.json": env("SA_URL")}
+         "data/pg.json": _pg_cfg().get("base"), "data/sa.json": env("SA_URL"),
+         "data/ck.json": _ck_cfg().get("base")}
     for k, cfg in EXTRA_FEEDS.items():
         m[f"data/{k}.json"] = (cfg or {}).get("url", "")
     return {k: _src_host(v) for k, v in m.items() if v}
 # The only tabs that also list other stores' deals; every other tab stays Amazon-only.
 OTHER_STORE_TABS = {"data/amazon_links.json", "data/descontos.json", "data/dez.json",
-                    "data/nas.json", "data/dib.json"}
+                    "data/nas.json", "data/dib.json", "data/ck.json"}
 # ...except these stores (and anything reached through an Awin link), which every
 # tab shows, each with its own coloured dot.
 FEATURED_SHOPS = {"Worten", "AliExpress", "PCComponentes", "Prozis"}
@@ -2755,6 +2756,159 @@ def get_bc_items() -> list:
     return out
 
 
+# SC tab: a price comparator. Only products whose CHEAPEST in-stock offer is at
+# one of the owner's affiliate stores are listed (row = that store's own link).
+# The comparator's address lives in the CK_JSON secret ({"base": ...}).
+CK_KEY = "data/ck.json"
+CK_MAP_KEY = "data/ck_map.json"
+CK_STORES = {"worten": "Worten", "darty": "Darty", "prozis": "Prozis",
+             "auchan": "Auchan", "primor": "Primor"}
+CK_LISTS = ("/", "/promocoes", "/promocoes?page=2", "/promocoes?page=3",
+            "/categoria/tecnologia", "/categoria/eletronica", "/categoria/televisores",
+            "/categoria/informatica", "/categoria/computadores", "/categoria/telemoveis-smartphones",
+            "/categoria/smartphones-e-acessorios", "/categoria/gaming", "/categoria/playstation",
+            "/categoria/imagem-e-som", "/categoria/hi-fi", "/categoria/electrodomesticos",
+            "/categoria/pequenos-electrodomesticos-de-cozinha",
+            "/categoria/grandes-electrodomesticos-de-cozinha",
+            "/categoria/electrodomesticos-de-limpeza", "/categoria/relogios",
+            "/categoria/perfumes", "/categoria/maquilhagem", "/categoria/cosmetica",
+            "/categoria/capilares", "/categoria/solares", "/categoria/saude-e-beleza",
+            "/categoria/nutricao-desportiva", "/categoria/suplementos-e-vitaminas",
+            "/categoria/supermercado", "/categoria/bebidas-3")
+CK_LISTS_PER_RUN = 3     # list pages read per run (rotating)
+CK_PAGES_PER_RUN = 15    # product pages read per run (2 s apart)
+CK_RECHECK_H = 12        # a product's offers are re-read after this long
+CK_KEEP_DAYS = 3         # products off every list for this long are dropped
+
+
+def _ck_cfg() -> dict:
+    try:
+        return json.loads(os.environ.get("CK_JSON", "") or "{}")
+    except ValueError:
+        return {}
+
+
+def _ck_store(name: str) -> str:
+    n = name.strip().lower()
+    return next((v for k, v in CK_STORES.items() if n == k or n.startswith(k + " ")), "")
+
+
+def _ck_clean_url(u: str) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    sp = urlsplit(html.unescape(u))
+    q = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if not k.startswith("utm_")]
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(q), ""))
+
+
+def _ck_offers(page: str) -> list:
+    """Store offers of a product page: name, price, link, cheapest?, unavailable?"""
+    i = page.find("Comparar preços")
+    if i < 0:
+        return []
+    sec = page[i:]
+    j = sec.find("Grátis para iOS")
+    if j > 0:
+        sec = sec[:j]
+    out = []
+    for blk in sec.split('<img alt="')[1:]:
+        name = html.unescape(blk.split('"', 1)[0]).strip()
+        sp = re.search(r"<span[^>]*>(.*?)</span>", blk, re.S)
+        status = re.sub(r"<[^>]+>", "", sp.group(1)) if sp else ""
+        pm = re.search(r"<p[^>]*>\s*([\d.]+,\d{2})\s*€\s*</p>", blk[sp.end():] if sp else blk)
+        lm = re.search(r'href="(https?://[^"]+)"', blk)
+        if not (name and pm):
+            continue
+        out.append({"s": name, "p": float(pm.group(1).replace(".", "").replace(",", ".")),
+                    "u": _ck_clean_url(lm.group(1)) if lm else "",
+                    "cheap": "Mais barato" in status, "na": "Indispon" in status})
+    return out
+
+
+def _eur(x: float) -> str:
+    return f"{x:.2f}".replace(".", ",") + " €"
+
+
+def get_ck_items() -> list:
+    """Queues the SC rows (non-Amazon) for this tab; returns no Amazon items."""
+    base = (_ck_cfg().get("base") or "").rstrip("/")
+    if not base:
+        return []
+    st = r2_get_amazon_links(CK_MAP_KEY) or {}
+    cand: dict = st.get("c") or {}     # product path -> last seen on a list
+    prod: dict = st.get("p") or {}     # product path -> {t, n, o, nx, q}
+    i0 = int(st.get("i") or 0)
+    sess = requests.Session()
+    sess.headers.update(_BROWSER_HEADERS)
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    for k in range(CK_LISTS_PER_RUN):
+        path = CK_LISTS[(i0 + k) % len(CK_LISTS)]
+        try:
+            r = sess.get(base + path, timeout=40)
+            if r.status_code == 429:
+                break
+            for pid in dict.fromkeys(re.findall(r'href="/produto/(\d+/[^"?#]+)"', r.text)):
+                cand[pid] = now_iso
+        except requests.RequestException as e:
+            log.warning("ck list: %s", e)
+        time.sleep(2)
+    i0 = (i0 + CK_LISTS_PER_RUN) % len(CK_LISTS)
+    keep = (now - timedelta(days=CK_KEEP_DAYS)).isoformat()
+    cand = {k: v for k, v in cand.items() if v >= keep}
+    prod = {k: v for k, v in prod.items() if k in cand}
+    stale = (now - timedelta(hours=CK_RECHECK_H)).isoformat()
+    due = sorted((k for k in cand if (prod.get(k) or {}).get("t", "") < stale),
+                 key=lambda k: (prod.get(k) or {}).get("t", ""))
+    read = 0
+    for pid in due[:CK_PAGES_PER_RUN]:
+        try:
+            r = sess.get(f"{base}/produto/{pid}", timeout=40)
+        except requests.RequestException as e:
+            log.warning("ck page: %s", e)
+            continue
+        if r.status_code == 429:
+            break
+        if r.status_code == 404:
+            cand.pop(pid, None)
+            prod.pop(pid, None)
+            continue
+        if r.status_code != 200:
+            continue
+        read += 1
+        offers = [o for o in _ck_offers(r.text) if not o["na"]]
+        ours = [o for o in offers if o["cheap"] and o["u"] and _ck_store(o["s"])] if len(offers) >= 2 else []
+        others = sorted(o["p"] for o in offers if not o["cheap"])
+        nm = re.search(r'"@type"\s*:\s*"Product"\s*,\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"', r.text)
+        e = prod.get(pid) or {}
+        e["t"] = now_iso
+        if nm:
+            try:
+                e["n"] = _clean_name(json.loads('"' + nm.group(1) + '"'))
+            except ValueError:
+                pass
+        if ours:
+            e["o"] = [[_ck_store(o["s"]), o["u"], o["p"]] for o in ours]
+            e["nx"] = others[0] if others else 0
+            e.setdefault("q", now_iso)
+        else:
+            for f in ("o", "nx", "q"):
+                e.pop(f, None)
+        prod[pid] = e
+        time.sleep(2)
+    rows = 0
+    for pid, e in prod.items():
+        for shop, url, price in e.get("o") or []:
+            label = f"{e.get('n') or 'Produto'} · {_eur(price)}"
+            if e.get("nx") and e["nx"] > price:
+                label += f" (−{_eur(e['nx'] - price)} que a 2.ª loja)"
+            tab_other(shop, url, e.get("q", ""), "", label)
+            rows += 1
+    r2_put_amazon_links({"c": cand, "p": prod, "i": i0}, CK_MAP_KEY)
+    log.info("ck: %d rows, %d candidates, %d product pages read, %d still due",
+             rows, len(cand), read, max(0, len(due) - read))
+    return []
+
+
 def make_feed_provider(key: str):
     """items_fn for one configured feed tab: (amazon_url, date, coupon, low, name)."""
     def _items():
@@ -2902,7 +3056,7 @@ def scrape_amazon_links():
         ([], [], get_g4_items, "data/g4.json"),
         (JP_CHANNELS, [], None, "data/jp.json"),
         ([], [], get_xaxu_items, XAXU_KEY),
-    ] + [(TG_TABS[k], [], None, f"data/{k}.json") for k in TG_NEW_TABS if TG_TABS.get(k)] + [([], [], make_feed_provider(k), f"data/{k}.json") for k in FEED_KEYS] + [([], [], get_bc_items, BC_KEY)]
+    ] + [(TG_TABS[k], [], None, f"data/{k}.json") for k in TG_NEW_TABS if TG_TABS.get(k)] + [([], [], make_feed_provider(k), f"data/{k}.json") for k in FEED_KEYS] + [([], [], get_bc_items, BC_KEY), ([], [], get_ck_items, CK_KEY)]
     _XAXU_CTX["cleared"] = cleared
     _COUPON_CTX.update(low=low_cache, names=name_map)
     for i, (channels, web_pages, items_fn, state_key) in enumerate(TAB_ROWS):
@@ -2916,7 +3070,7 @@ def scrape_amazon_links():
                                 "data/cdc.json", "data/ee.json", "data/bp.json", SA_KEY, COUPON_KEY,
                                 "data/f1.json", "data/f2.json", "data/f3.json",
                                 "data/f4.json", "data/f5.json", "data/f6.json",
-                                "data/f7.json", "data/f8.json", "data/f9.json", BC_KEY)
+                                "data/f7.json", "data/f8.json", "data/f9.json", BC_KEY, CK_KEY)
         # TITAS: only top-1000 most-popular AND at all-time low.
         top_rank = 1000 if state_key == "data/titas.json" else None
         # Fair share of the Keepa token budget: a tab may spend at most its slice
@@ -3788,6 +3942,7 @@ const TABS = [
   { id:"f8",     label:"MP",         src:"/data/f8.json",           kind:"tg" },
   { id:"f9",     label:"CG",         src:"/data/f9.json",           kind:"tg" },
   { id:"bc",     label:"BC",         src:"/data/bc.json",           kind:"tg" },
+  { id:"ck",     label:"SC",         src:"/data/ck.json",           kind:"tg" },
   { id:"bom",    label:"Bom",        src:"/data/bom.json",          kind:"tg", group:true },
   { id:"amzl",   label:"Lista Amazon", src:"/data/amzlist.json",    kind:"tg", group:true, upload:true, nomerge:true },
   { id:"alix",   label:"AliExpress", src:"/data/aliexpress.json",   kind:"tg" },
