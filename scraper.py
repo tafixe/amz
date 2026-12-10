@@ -2761,10 +2761,8 @@ def get_bc_items() -> list:
 # The comparator's address lives in the CK_JSON secret ({"base": ...}).
 CK_KEY = "data/ck.json"
 CK_MAP_KEY = "data/ck_map.json"
-CK_STORES = {"worten": "Worten", "darty": "Darty", "prozis": "Prozis",
-             "auchan": "Auchan", "primor": "Primor"}
-CK_LISTS = ("/", "/promocoes", "/promocoes?page=2", "/promocoes?page=3",
-            "/categoria/tecnologia", "/categoria/eletronica", "/categoria/televisores",
+CK_STORES = {"worten": "Worten", "darty": "Darty", "prozis": "Prozis", "primor": "Primor"}
+CK_LISTS = ("/", "/categoria/tecnologia", "/categoria/eletronica", "/categoria/televisores",
             "/categoria/informatica", "/categoria/computadores", "/categoria/telemoveis-smartphones",
             "/categoria/smartphones-e-acessorios", "/categoria/gaming", "/categoria/playstation",
             "/categoria/imagem-e-som", "/categoria/hi-fi", "/categoria/electrodomesticos",
@@ -2773,8 +2771,7 @@ CK_LISTS = ("/", "/promocoes", "/promocoes?page=2", "/promocoes?page=3",
             "/categoria/electrodomesticos-de-limpeza", "/categoria/relogios",
             "/categoria/perfumes", "/categoria/maquilhagem", "/categoria/cosmetica",
             "/categoria/capilares", "/categoria/solares", "/categoria/saude-e-beleza",
-            "/categoria/nutricao-desportiva", "/categoria/suplementos-e-vitaminas",
-            "/categoria/supermercado", "/categoria/bebidas-3")
+            "/categoria/nutricao-desportiva", "/categoria/suplementos-e-vitaminas")
 CK_LISTS_PER_RUN = 3     # list pages read per run (rotating)
 CK_PAGES_PER_RUN = 15    # product pages read per run (2 s apart)
 CK_RECHECK_H = 12        # a product's offers are re-read after this long
@@ -2898,6 +2895,8 @@ def get_ck_items() -> list:
     rows = 0
     for pid, e in prod.items():
         for shop, url, price in e.get("o") or []:
+            if shop not in CK_STORES.values():      # store dropped from the list
+                continue
             label = f"{e.get('n') or 'Produto'} · {_eur(price)}"
             if e.get("nx") and e["nx"] > price:
                 label += f" (−{_eur(e['nx'] - price)} que a 2.ª loja)"
