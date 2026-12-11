@@ -2958,6 +2958,7 @@ def get_ck_items() -> list:
         prod[pid] = e
         time.sleep(2)
     rows = 0
+    kst = {"below": 0, "cheaper": 0, "amazon": 0, "none": 0}
     for pid, e in prod.items():
         for shop, url, price in e.get("o") or []:
             if shop not in CK_STORES.values():      # store dropped from the list
@@ -2973,10 +2974,19 @@ def get_ck_items() -> list:
             elif k.get("c"):
                 label += f" · Amazon {_eur(k['c'] / 100)}"
             tab_other(shop, url, e.get("q", ""), "", label)
+            if k.get("m") and price * 100 <= k["m"]:     # same green dot as Keepa lows
+                for r in _EXTRA_ROWS.get(_CUR_TAB[0] or "", []):
+                    if r["url"] == url:
+                        r.update(low=True, minp=round(k['m'] / 100, 2), minlbl="Amazon")
             rows += 1
+            kst["below" if k.get("m") and price * 100 <= k["m"] else
+                "cheaper" if k.get("c") and price * 100 < k["c"] else
+                "amazon" if k.get("c") else "none"] += 1
     r2_put_amazon_links({"c": cand, "p": prod, "i": i0}, CK_MAP_KEY)
-    log.info("ck: %d rows, %d candidates, %d product pages read, %d still due",
-             rows, len(cand), read, max(0, len(due) - read))
+    log.info("ck: %d rows, %d candidates, %d product pages read, %d still due; vs Amazon: "
+             "%d below its all-time low, %d cheaper, %d Amazon cheaper, %d not on Amazon/unchecked",
+             rows, len(cand), read, max(0, len(due) - read),
+             kst["below"], kst["cheaper"], kst["amazon"], kst["none"])
     return []
 
 
