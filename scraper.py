@@ -2773,8 +2773,8 @@ CK_LISTS_PER_RUN = 3     # list pages read per run (rotating)
 CK_PAGES_PER_RUN = 15    # product pages read per run (2 s apart)
 CK_RECHECK_H = 12        # a product's offers are re-read after this long
 CK_KEEP_DAYS = 3         # products off every list for this long are dropped
-CK_KEEPA_PER_RUN = 3     # EAN lookups on Keepa per run (listed deals only, 24h cache)
-CK_KEEPA_MIN_LEFT = 20   # never dig below this many Keepa tokens
+CK_KEEPA_PER_RUN = 10    # EAN lookups per run, at the START of the run (tokens are
+                         # spent by the other tabs later), out of the shared budget
 
 
 def _ck_cfg() -> dict:
@@ -2829,12 +2829,7 @@ def _ck_keepa(entries: list, now_iso: str):
     k = {"a": asin, "c": current cents, "m": all-time-low cents}."""
     if not KEEPA_API_KEY or not entries:
         return
-    try:   # free status call: leave the tokens alone when the pot is low
-        left = requests.get("https://api.keepa.com/token", params={"key": KEEPA_API_KEY},
-                            timeout=30).json().get("tokensLeft", 0)
-        if left < CK_KEEPA_MIN_LEFT + len(entries):
-            log.info("ck keepa: skipped, %s tokens left", left)
-            return
+    try:
         data = requests.get("https://api.keepa.com/product", timeout=60, params={
             "key": KEEPA_API_KEY, "domain": KEEPA_DOMAIN, "stats": 180,
             "code": ",".join(e["ean"] for e in entries)}).json()
@@ -2863,6 +2858,25 @@ def _ck_keepa(entries: list, now_iso: str):
         e["k"], e["kt"] = k, now_iso
         found += bool(k)
     log.info("ck keepa: %d/%d EANs on Amazon (tokensLeft %s)", found, len(entries), data.get("tokensLeft"))
+
+
+def ck_keepa_first(price_budget: list):
+    """Before the tabs run: Amazon.es price (by EAN) of the SC deals that are
+    listed now and were not checked in 24h. Never-checked ones go first."""
+    if not KEEPA_API_KEY or not _ck_cfg().get("base") or price_budget[0] <= 0:
+        return
+    st = r2_get_amazon_links(CK_MAP_KEY) or {}
+    prod = st.get("p") or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    kday = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    due = sorted((e for e in prod.values() if e.get("o") and e.get("ean") and e.get("kt", "") < kday),
+                 key=lambda e: e.get("kt", ""))
+    batch = due[:min(CK_KEEPA_PER_RUN, price_budget[0])]
+    if not batch:
+        return
+    _ck_keepa(batch, now_iso)
+    price_budget[0] -= sum(1 for e in batch if e.get("k"))
+    r2_put_amazon_links(st, CK_MAP_KEY)
 
 
 def get_ck_items() -> list:
@@ -2938,10 +2952,6 @@ def get_ck_items() -> list:
                 e.pop(f, None)
         prod[pid] = e
         time.sleep(2)
-    kday = (now - timedelta(hours=24)).isoformat()
-    kdue = [e for e in prod.values() if e.get("o") and e.get("ean") and e.get("kt", "") < kday]
-    never = [e for e in kdue if "kt" not in e]          # new deals: all at once
-    _ck_keepa((never + [e for e in kdue if "kt" in e][:CK_KEEPA_PER_RUN])[:60], now_iso)
     rows = 0
     for pid, e in prod.items():
         for shop, url, price in e.get("o") or []:
@@ -3086,6 +3096,10 @@ def scrape_amazon_links():
         amzlist_keepa_first(low_cache, price_budget, all_asins)
     except Exception as e:   # the uploaded list must never break the run
         log.error("amzlist keepa: %s", e)
+    try:
+        ck_keepa_first(price_budget)
+    except Exception as e:
+        log.error("ck keepa: %s", e)
 
     # Deals on several lists are NOT removed anymore: every tab keeps its copy
     # and the UI colors the row, stronger the more lists carry it. `results`
