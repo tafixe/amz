@@ -2864,6 +2864,8 @@ def ck_keepa_first(price_budget: list):
     """Before the tabs run: Amazon.es price (by EAN) of the SC deals that are
     listed now and were not checked in 24h. Never-checked ones go first."""
     if not KEEPA_API_KEY or not _ck_cfg().get("base") or price_budget[0] <= 0:
+        log.info("ck keepa first: off (key %s, base %s, budget %s)", bool(KEEPA_API_KEY),
+                 bool(_ck_cfg().get("base")), price_budget[0])
         return
     st = r2_get_amazon_links(CK_MAP_KEY) or {}
     prod = st.get("p") or {}
@@ -2872,6 +2874,9 @@ def ck_keepa_first(price_budget: list):
     due = sorted((e for e in prod.values() if e.get("o") and e.get("ean") and e.get("kt", "") < kday),
                  key=lambda e: e.get("kt", ""))
     batch = due[:min(CK_KEEPA_PER_RUN, price_budget[0])]
+    log.info("ck keepa first: %d listed, %d with EAN, %d due, budget %d",
+             sum(1 for e in prod.values() if e.get("o")),
+             sum(1 for e in prod.values() if e.get("o") and e.get("ean")), len(due), price_budget[0])
     if not batch:
         return
     _ck_keepa(batch, now_iso)
