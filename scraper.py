@@ -2773,6 +2773,8 @@ CK_LISTS_PER_RUN = 3     # list pages read per run (rotating)
 CK_PAGES_PER_RUN = 15    # product pages read per run (2 s apart)
 CK_RECHECK_H = 12        # a product's offers are re-read after this long
 CK_KEEP_DAYS = 3         # products off every list for this long are dropped
+CK_KEEPA_PER_RUN = 3     # EAN lookups on Keepa per run (listed deals only, 24h cache)
+CK_KEEPA_MIN_LEFT = 20   # never dig below this many Keepa tokens
 
 
 def _ck_cfg() -> dict:
@@ -2820,6 +2822,47 @@ def _ck_offers(page: str) -> list:
 
 def _eur(x: float) -> str:
     return f"{x:.2f}".replace(".", ",") + " €"
+
+
+def _ck_keepa(entries: list, now_iso: str):
+    """Amazon.es price of each product by EAN (1 token per product found):
+    k = {"a": asin, "c": current cents, "m": all-time-low cents}."""
+    if not KEEPA_API_KEY or not entries:
+        return
+    try:   # free status call: leave the tokens alone when the pot is low
+        left = requests.get("https://api.keepa.com/token", params={"key": KEEPA_API_KEY},
+                            timeout=30).json().get("tokensLeft", 0)
+        if left < CK_KEEPA_MIN_LEFT + len(entries):
+            log.info("ck keepa: skipped, %s tokens left", left)
+            return
+        data = requests.get("https://api.keepa.com/product", timeout=60, params={
+            "key": KEEPA_API_KEY, "domain": KEEPA_DOMAIN, "stats": 180,
+            "code": ",".join(e["ean"] for e in entries)}).json()
+    except (requests.RequestException, ValueError) as ex:
+        log.warning("ck keepa: %s", ex)
+        return
+    if "products" not in data:
+        log.warning("ck keepa: no products (tokensLeft %s)", data.get("tokensLeft"))
+        return
+    by_ean: dict = {}
+    for p in data.get("products") or []:
+        st = p.get("stats") or {}
+        mn, cur = st.get("min") or [], st.get("current") or []
+        lows = [mn[i][1] for i in KEEPA_PRICE_SERIES if i < len(mn) and isinstance(mn[i], list)
+                and isinstance(mn[i][1], int) and mn[i][1] > 0]
+        curs = [cur[i] for i in KEEPA_PRICE_SERIES if i < len(cur) and isinstance(cur[i], int) and cur[i] > 0]
+        info = {"a": p.get("asin", ""), "c": min(curs) if curs else 0, "m": min(lows) if lows else 0}
+        for code in (p.get("eanList") or []) + (p.get("upcList") or []):
+            prev = by_ean.get(code)
+            if not prev or (info["c"] and (not prev["c"] or info["c"] < prev["c"])):
+                by_ean[code] = info
+    found = 0
+    for e in entries:
+        ean = e["ean"]
+        k = by_ean.get(ean) or by_ean.get(ean.lstrip("0")) or by_ean.get(ean.zfill(13)) or {}
+        e["k"], e["kt"] = k, now_iso
+        found += bool(k)
+    log.info("ck keepa: %d/%d EANs on Amazon (tokensLeft %s)", found, len(entries), data.get("tokensLeft"))
 
 
 def get_ck_items() -> list:
@@ -2872,9 +2915,12 @@ def get_ck_items() -> list:
         offers = [o for o in _ck_offers(r.text) if not o["na"]]
         ours = [o for o in offers if o["cheap"] and o["u"] and _ck_store(o["s"])] if len(offers) >= 2 else []
         others = sorted(o["p"] for o in offers if not o["cheap"])
+        em = re.search(r'"gtin13"\s*:\s*"(\d{8,14})"', r.text)
         nm = re.search(r'"@type"\s*:\s*"Product"\s*,\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"', r.text)
         e = prod.get(pid) or {}
         e["t"] = now_iso
+        if em:
+            e["ean"] = em.group(1)
         if nm:
             try:
                 e["n"] = _clean_name(json.loads('"' + nm.group(1) + '"'))
@@ -2889,6 +2935,9 @@ def get_ck_items() -> list:
                 e.pop(f, None)
         prod[pid] = e
         time.sleep(2)
+    kday = (now - timedelta(hours=24)).isoformat()
+    kdue = [e for e in prod.values() if e.get("o") and e.get("ean") and e.get("kt", "") < kday]
+    _ck_keepa(kdue[:CK_KEEPA_PER_RUN], now_iso)
     rows = 0
     for pid, e in prod.items():
         for shop, url, price in e.get("o") or []:
@@ -2897,6 +2946,13 @@ def get_ck_items() -> list:
             label = f"{e.get('n') or 'Produto'} · {_eur(price)}"
             if e.get("nx") and e["nx"] > price:
                 label += f" (−{_eur(e['nx'] - price)} que a 2.ª loja)"
+            k = e.get("k") or {}
+            if k.get("m") and price * 100 <= k["m"]:
+                label += f" · 🟢 abaixo do mínimo Amazon ({_eur(k['m'] / 100)})"
+            elif k.get("c") and price * 100 < k["c"]:
+                label += f" · mais barato que a Amazon ({_eur(k['c'] / 100)})"
+            elif k.get("c"):
+                label += f" · Amazon {_eur(k['c'] / 100)}"
             tab_other(shop, url, e.get("q", ""), "", label)
             rows += 1
     r2_put_amazon_links({"c": cand, "p": prod, "i": i0}, CK_MAP_KEY)
