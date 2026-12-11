@@ -2896,8 +2896,11 @@ def get_ck_items() -> list:
     stale = (now - timedelta(hours=CK_RECHECK_H)).isoformat()
     due = sorted((k for k in cand if (prod.get(k) or {}).get("t", "") < stale),
                  key=lambda k: (prod.get(k) or {}).get("t", ""))
+    # Listed deals read before EANs were kept: re-read them first (one-off catch-up).
+    fix = [k for k in cand if (prod.get(k) or {}).get("o") and not prod[k].get("ean")]
+    due = fix[:60] + [k for k in due if k not in fix][:CK_PAGES_PER_RUN]
     read = 0
-    for pid in due[:CK_PAGES_PER_RUN]:
+    for pid in due:
         try:
             r = sess.get(f"{base}/produto/{pid}", timeout=40)
         except requests.RequestException as e:
@@ -2937,7 +2940,8 @@ def get_ck_items() -> list:
         time.sleep(2)
     kday = (now - timedelta(hours=24)).isoformat()
     kdue = [e for e in prod.values() if e.get("o") and e.get("ean") and e.get("kt", "") < kday]
-    _ck_keepa(kdue[:CK_KEEPA_PER_RUN], now_iso)
+    never = [e for e in kdue if "kt" not in e]          # new deals: all at once
+    _ck_keepa((never + [e for e in kdue if "kt" in e][:CK_KEEPA_PER_RUN])[:60], now_iso)
     rows = 0
     for pid, e in prod.items():
         for shop, url, price in e.get("o") or []:
