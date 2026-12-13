@@ -2893,6 +2893,7 @@ def get_ck_items() -> list:
     cand: dict = st.get("c") or {}     # product path -> last seen on a list
     prod: dict = st.get("p") or {}     # product path -> {t, n, o, nx, q}
     i0 = int(st.get("i") or 0)
+    wseen: dict = st.get("w") or {}    # worten product id -> {ean, p, t} seen on the comparator
     sess = requests.Session()
     sess.headers.update(_BROWSER_HEADERS)
     now = datetime.now(timezone.utc)
@@ -2937,7 +2938,7 @@ def get_ck_items() -> list:
         offers = [o for o in _ck_offers(r.text) if not o["na"]]
         ours = [o for o in offers if o["cheap"] and o["u"] and _ck_store(o["s"])] if len(offers) >= 2 else []
         others = sorted(o["p"] for o in offers if not o["cheap"])
-        em = re.search(r'"gtin13"\s*:\s*"(\d{8,14})"', r.text)
+        em = re.search(r'"gtin(?:8|12|13|14)?"\s*:\s*"(\d{8,14})"', r.text)
         nm = re.search(r'"@type"\s*:\s*"Product"\s*,\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"', r.text)
         e = prod.get(pid) or {}
         e["t"] = now_iso
@@ -2956,7 +2957,14 @@ def get_ck_items() -> list:
             for f in ("o", "nx", "q"):
                 e.pop(f, None)
         prod[pid] = e
+        if e.get("ean"):
+            for o in offers:
+                wid = _wt_id(o["u"]) if _ck_store(o["s"]) == "Worten" else ""
+                if wid:
+                    wseen[wid] = {"ean": e["ean"], "p": o["p"], "t": now_iso}
         time.sleep(2)
+    if len(wseen) > 5000:
+        wseen = dict(sorted(wseen.items(), key=lambda kv: kv[1].get("t", ""))[-5000:])
     rows = 0
     kst = {"below": 0, "cheaper": 0, "amazon": 0, "none": 0}
     for pid, e in prod.items():
@@ -2982,7 +2990,7 @@ def get_ck_items() -> list:
             kst["below" if k.get("m") and price * 100 <= k["m"] else
                 "cheaper" if k.get("c") and price * 100 < k["c"] else
                 "amazon" if k.get("c") else "none"] += 1
-    r2_put_amazon_links({"c": cand, "p": prod, "i": i0}, CK_MAP_KEY)
+    r2_put_amazon_links({"c": cand, "p": prod, "i": i0, "w": wseen}, CK_MAP_KEY)
     log.info("ck: %d rows, %d candidates, %d product pages read, %d still due; vs Amazon: "
              "%d below its all-time low, %d cheaper, %d Amazon cheaper, %d not on Amazon/unchecked",
              rows, len(cand), read, max(0, len(due) - read),
@@ -2990,14 +2998,17 @@ def get_ck_items() -> list:
     return []
 
 
-# Worten tab: Amazon.es price of each listed Worten product, by the EAN read
-# from the Worten page itself (with its current price). Same green dot as the
+# Worten tab: Amazon.es price of each listed Worten product, by its EAN and
+# Worten price as seen on the SC comparator (the store itself blocks the runner). Same green dot as the
 # Keepa lows when the Worten price is at/below Amazon's all-time low.
 WT_EAN_KEY = "data/wt_ean.json"
-WT_PAGES_PER_RUN = 10    # Worten product pages read per run (2 s apart)
-WT_RECHECK_H = 24        # a Worten page (price) is re-read after this long
 WT_KEEPA_PER_RUN = 10    # Keepa EAN lookups per run, out of the shared budget
 WT_KEEPA_DAYS = 3        # Amazon side re-checked after this long
+
+
+def _wt_id(u: str) -> str:
+    m = re.search(r"worten\.pt/produtos/[^?#]*?-(\d{5,})/?(?:[?#]|$)", u or "")
+    return m.group(1) if m else ""
 
 
 def wt_keepa_first(price_budget: list):
@@ -3020,41 +3031,23 @@ def wt_keepa_first(price_budget: list):
 
 
 def wt_ean_annotate(links: list):
-    """Read a few Worten pages (EAN + price) and mark the listed rows."""
+    """EAN + Worten price from the comparator; mark the listed rows vs Amazon."""
     st = r2_get_amazon_links(WT_EAN_KEY) or {}
     urls = {l["url"] for l in links}
     m = {u: e for u, e in (st.get("m") or {}).items() if u in urls}
-    now = datetime.now(timezone.utc)
-    now_iso = now.isoformat()
-    stale = (now - timedelta(hours=WT_RECHECK_H)).isoformat()
     ck_base = _ck_cfg().get("base") or ""
     ck_src = _src_host(ck_base) if ck_base else ""
     own = [l for l in links if not (ck_src and l.get("src") == ck_src)]   # SC rows carry their own
-    due = sorted((l["url"] for l in own if (m.get(l["url"]) or {}).get("t", "") < stale),
-                 key=lambda u: (m.get(u) or {}).get("t", ""))
-    sess = requests.Session()
-    sess.headers.update(_BROWSER_HEADERS)
-    read = blocked = 0
-    for u in due[:WT_PAGES_PER_RUN]:
-        try:
-            r = sess.get(u, timeout=30)
-        except requests.RequestException as e:
-            log.warning("wt page: %s", e)
+    wseen = (r2_get_amazon_links(CK_MAP_KEY) or {}).get("w") or {} if ck_base else {}
+    for l in own:
+        w = wseen.get(_wt_id(l["url"]))
+        if not w:
             continue
-        if r.status_code in (403, 429):
-            blocked = r.status_code
-            break
-        e = m.get(u) or {}
-        e["t"] = now_iso
-        if r.status_code == 200:
-            g = re.search(r'"gtin13"\s*:\s*"(\d{8,14})"', r.text)
-            pr = re.search(r'"offers"\s*:\s*\{[^{}]*?"price"\s*:\s*"?(\d+(?:\.\d+)?)', r.text)
-            if g:
-                e["ean"] = g.group(1)
-            e["p"] = float(pr.group(1)) if pr else 0
-            read += 1
-        m[u] = e
-        time.sleep(2)
+        e = m.setdefault(l["url"], {})
+        if e.get("ean") != w["ean"]:
+            e.pop("k", None)
+            e.pop("kt", None)
+        e.update(ean=w["ean"], p=w["p"])
     marked = 0
     for l in own:
         e = m.get(l["url"]) or {}
@@ -3072,8 +3065,8 @@ def wt_ean_annotate(links: list):
             sfx += f" · Amazon {_eur(k['c'] / 100)}"
         l["name"] = (l.get("name") or "Produto Worten") + sfx
     r2_put_amazon_links({"m": m}, WT_EAN_KEY)
-    log.info("wt ean: %d listed, %d pages read%s, %d with EAN, %d Amazon-checked, %d below Amazon's all-time low",
-             len(own), read, f" (stopped: HTTP {blocked})" if blocked else "",
+    log.info("wt ean: %d listed, %d with EAN, %d Amazon-checked, %d below Amazon's all-time low",
+             len(own),
              sum(1 for e in m.values() if e.get("ean")), sum(1 for e in m.values() if "kt" in e), marked)
 
 
