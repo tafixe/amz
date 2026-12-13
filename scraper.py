@@ -2990,6 +2990,93 @@ def get_ck_items() -> list:
     return []
 
 
+# Worten tab: Amazon.es price of each listed Worten product, by the EAN read
+# from the Worten page itself (with its current price). Same green dot as the
+# Keepa lows when the Worten price is at/below Amazon's all-time low.
+WT_EAN_KEY = "data/wt_ean.json"
+WT_PAGES_PER_RUN = 10    # Worten product pages read per run (2 s apart)
+WT_RECHECK_H = 24        # a Worten page (price) is re-read after this long
+WT_KEEPA_PER_RUN = 10    # Keepa EAN lookups per run, out of the shared budget
+WT_KEEPA_DAYS = 3        # Amazon side re-checked after this long
+
+
+def wt_keepa_first(price_budget: list):
+    if not KEEPA_API_KEY or price_budget[0] <= 0:
+        return
+    st = r2_get_amazon_links(WT_EAN_KEY) or {}
+    m = st.get("m") or {}
+    now = datetime.now(timezone.utc)
+    cut = (now - timedelta(days=WT_KEEPA_DAYS)).isoformat()
+    due = sorted((e for e in m.values() if e.get("ean") and e.get("kt", "") < cut),
+                 key=lambda e: e.get("kt", ""))
+    batch = due[:min(WT_KEEPA_PER_RUN, price_budget[0])]
+    log.info("wt keepa first: %d listed, %d with EAN, %d due, budget %d",
+             len(m), sum(1 for e in m.values() if e.get("ean")), len(due), price_budget[0])
+    if not batch:
+        return
+    _ck_keepa(batch, now.isoformat())
+    price_budget[0] -= sum(1 for e in batch if e.get("k"))
+    r2_put_amazon_links(st, WT_EAN_KEY)
+
+
+def wt_ean_annotate(links: list):
+    """Read a few Worten pages (EAN + price) and mark the listed rows."""
+    st = r2_get_amazon_links(WT_EAN_KEY) or {}
+    urls = {l["url"] for l in links}
+    m = {u: e for u, e in (st.get("m") or {}).items() if u in urls}
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    stale = (now - timedelta(hours=WT_RECHECK_H)).isoformat()
+    ck_base = _ck_cfg().get("base") or ""
+    ck_src = _src_host(ck_base) if ck_base else ""
+    own = [l for l in links if not (ck_src and l.get("src") == ck_src)]   # SC rows carry their own
+    due = sorted((l["url"] for l in own if (m.get(l["url"]) or {}).get("t", "") < stale),
+                 key=lambda u: (m.get(u) or {}).get("t", ""))
+    sess = requests.Session()
+    sess.headers.update(_BROWSER_HEADERS)
+    read = blocked = 0
+    for u in due[:WT_PAGES_PER_RUN]:
+        try:
+            r = sess.get(u, timeout=30)
+        except requests.RequestException as e:
+            log.warning("wt page: %s", e)
+            continue
+        if r.status_code in (403, 429):
+            blocked = r.status_code
+            break
+        e = m.get(u) or {}
+        e["t"] = now_iso
+        if r.status_code == 200:
+            g = re.search(r'"gtin13"\s*:\s*"(\d{8,14})"', r.text)
+            pr = re.search(r'"offers"\s*:\s*\{[^{}]*?"price"\s*:\s*"?(\d+(?:\.\d+)?)', r.text)
+            if g:
+                e["ean"] = g.group(1)
+            e["p"] = float(pr.group(1)) if pr else 0
+            read += 1
+        m[u] = e
+        time.sleep(2)
+    marked = 0
+    for l in own:
+        e = m.get(l["url"]) or {}
+        k, p = e.get("k") or {}, e.get("p") or 0
+        if not p:
+            continue
+        sfx = f" · {_eur(p)}"
+        if k.get("m") and p * 100 <= k["m"]:
+            sfx += f" · 🟢 abaixo do mínimo Amazon ({_eur(k['m'] / 100)})"
+            l.update(low=True, minp=round(k["m"] / 100, 2), minlbl="Amazon")
+            marked += 1
+        elif k.get("c") and p * 100 < k["c"]:
+            sfx += f" · mais barato que a Amazon ({_eur(k['c'] / 100)})"
+        elif k.get("c"):
+            sfx += f" · Amazon {_eur(k['c'] / 100)}"
+        l["name"] = (l.get("name") or "Produto Worten") + sfx
+    r2_put_amazon_links({"m": m}, WT_EAN_KEY)
+    log.info("wt ean: %d listed, %d pages read%s, %d with EAN, %d Amazon-checked, %d below Amazon's all-time low",
+             len(own), read, f" (stopped: HTTP {blocked})" if blocked else "",
+             sum(1 for e in m.values() if e.get("ean")), sum(1 for e in m.values() if "kt" in e), marked)
+
+
 def make_feed_provider(key: str):
     """items_fn for one configured feed tab: (amazon_url, date, coupon, low, name)."""
     def _items():
@@ -3115,6 +3202,10 @@ def scrape_amazon_links():
         ck_keepa_first(price_budget)
     except Exception as e:
         log.error("ck keepa: %s", e)
+    try:
+        wt_keepa_first(price_budget)
+    except Exception as e:
+        log.error("wt keepa: %s", e)
 
     # Deals on several lists are NOT removed anymore: every tab keeps its copy
     # and the UI colors the row, stronger the more lists carry it. `results`
@@ -3229,6 +3320,10 @@ def scrape_amazon_links():
             del _SHORT_CACHE[k]
     r2_put_amazon_links({"c": _SHORT_CACHE}, SHORT_CACHE_KEY)
     wt_links = sorted(wt_all.values(), key=lambda l: l.get("date") or "", reverse=True)[:300]
+    try:
+        wt_ean_annotate(wt_links)
+    except Exception as e:   # the Amazon comparison must never break the Worten tab
+        log.error("wt ean: %s", e)
     r2_put_amazon_links({"updated": now_iso, "links": wt_links, "first": first_out}, "data/worten.json")
     log.info("[data/worten.json] worten tab: %d links (%d short links opened this run)",
              len(wt_links), _SHORT_OPENED[0])
