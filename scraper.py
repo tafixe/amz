@@ -64,7 +64,7 @@ try:
         TG_TABS[_k] = (TG_TABS.get(_k) or []) + _v if isinstance(_v, list) else _v
 except (ValueError, AttributeError, TypeError):
     pass
-TG_NEW_TABS = ("super", "erdc", "caza", "china", "cdc", "ee", "bp")
+TG_NEW_TABS = ("super", "erdc", "caza", "china", "cdc", "ee", "bp", "dn")
 
 # Extra Telegram tab ("JP"): channel names in a secret (JSON list).
 try:
@@ -341,7 +341,7 @@ def fetch_amazon_title(product_url: str, headers: dict | None = None) -> str:
     return ""
 
 
-def get_telegram_link_posts(channel: str) -> list[dict]:
+def get_telegram_link_posts(channel: str, pages: int = 1) -> list[dict]:
     """Scrape a public Telegram channel for recent posts' text (for link mining).
     Try both official preview hosts — one can serve an empty page for a given
     channel/region while the other returns the feed."""
@@ -367,8 +367,25 @@ def get_telegram_link_posts(channel: str) -> list[dict]:
         return out
 
     soup = BeautifulSoup(resp.text, "html.parser")
+    divs = soup.select("[data-post]")[-AMAZON_TELEGRAM_MAX_POSTS:]
+    # Busy channels post in bursts bigger than one preview page: read older ones.
+    page_divs = divs
+    for _ in range(pages - 1):
+        ids = [int(d["data-post"].rsplit("/", 1)[-1]) for d in page_divs
+               if d["data-post"].rsplit("/", 1)[-1].isdigit()]
+        if not ids or min(ids) <= 1:
+            break
+        try:
+            r = requests.get(resp.url.split("?", 1)[0], params={"before": min(ids)}, timeout=30,
+                             headers={"User-Agent": resp.request.headers["User-Agent"]})
+            r.raise_for_status()
+        except requests.RequestException as e:
+            log.warning("Telegram older page of %s: %s", channel, e)
+            break
+        page_divs = BeautifulSoup(r.text, "html.parser").select("[data-post]")
+        divs = page_divs + divs
 
-    for div in soup.select("[data-post]")[-AMAZON_TELEGRAM_MAX_POSTS:]:
+    for div in divs:
         dt = None
         date_link = div.select_one(".tgme_widget_message_date time[datetime]")
         if date_link:
@@ -603,7 +620,7 @@ def tab_source_names() -> dict:
     return {k: _src_host(v) for k, v in m.items() if v}
 # The only tabs that also list other stores' deals; every other tab stays Amazon-only.
 OTHER_STORE_TABS = {"data/amazon_links.json", "data/descontos.json", "data/dez.json",
-                    "data/nas.json", "data/dib.json", "data/ck.json"}
+                    "data/nas.json", "data/dib.json", "data/ck.json", "data/dn.json"}
 # ...except these stores (and anything reached through an Awin link), which every
 # tab shows, each with its own coloured dot.
 FEATURED_SHOPS = {"Worten", "AliExpress", "PCComponentes", "Prozis"}
@@ -716,6 +733,40 @@ def _coupon_targets(post_html: str, code: str, urls: list) -> list:
         pos, u = min(marks, key=lambda pm: (abs(pm[0] - h), pm[0] > h))
         if u not in out:
             out.append(u)
+    return out
+
+
+# Tabs whose channel posts in big bursts -> preview pages read per run.
+BUSY_TG_TABS = {"data/dn.json": 5}
+# Repeated under every post of such channels (cashback invites, one generic
+# store link that opens no product): never a deal.
+_NOT_A_DEAL = re.compile(r"letyshops\.|beruby\.|lovable\.app|temu\.to/", re.I)
+_LINE_PRICE = re.compile(r"\d[\d.]*,\d{2}\s*€")
+
+
+def _line_deal_names(html_text: str) -> dict:
+    """{link: "product · price"} for posts that open with a slogan or list many
+    products: the name is on the last line with a price above each link."""
+    out: dict = {}
+    prev = cur = ""
+    for raw in re.split(r"<br\s*/?>", html_text or ""):
+        links = [html.unescape(u) for u in re.findall(r'href="(https?://[^"]+)"', raw)]
+        t = html.unescape(re.sub(r"<[^>]+>", "", raw)).replace("*", "")
+        t = re.sub(r"https?://\S+", "", t)
+        t = re.sub(r"^[^\w(]*(?:\(?\d{1,2}[.)]+\)?\s+|\d\ufe0f?\u20e3\s*)?[^\w(]*", "", t).strip()
+        m = _LINE_PRICE.search(t)
+        if m and re.search(r"(?i)\b(?:portes|envio|poupas?)\b", t[:m.start()]):
+            pass                                  # shipping cost / saving, not the price
+        elif m:
+            name = re.sub(r"[\s—–:(-]+$", "", t[:m.start()])
+            name = name if len(name) >= 8 else prev
+            if name:
+                cur = f"{_clean_name(name[:110])} · {m.group(0)}"
+        elif len(t) >= 8 and not links:
+            prev = t
+        for u in links:
+            if cur:
+                out.setdefault(u, cur)
     return out
 
 
@@ -3236,7 +3287,7 @@ def scrape_amazon_links():
                                 "data/cholloes.json", "data/camel.json", "data/titas.json",
                                 "data/terapia.json", "data/dib.json", PG_KEY, "data/g4.json", "data/jp.json",
                                 XAXU_KEY, "data/super.json", "data/erdc.json", "data/caza.json", "data/china.json",
-                                "data/cdc.json", "data/ee.json", "data/bp.json", SA_KEY, COUPON_KEY,
+                                "data/cdc.json", "data/ee.json", "data/bp.json", "data/dn.json", SA_KEY, COUPON_KEY,
                                 "data/f1.json", "data/f2.json", "data/f3.json",
                                 "data/f4.json", "data/f5.json", "data/f6.json",
                                 "data/f7.json", "data/f8.json", "data/f9.json", BC_KEY, CK_KEY)
@@ -3487,6 +3538,7 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
     _IMAGE_URL = re.compile(r"\.(?:jpe?g|png|webp|gif|avif)(?:[_?#.]|$)|imgur\.com|alicdn\.com|"
                             r"aliexpress-media\.com|uguu\.se|/media/files/", re.I)
     _OTHER_SKIP = re.compile(r"t\.me/|telegram\.me/|/category/|worten\.pt/|whatsapp|facebook|instagram", re.I)
+    busy = state_key in BUSY_TG_TABS
     # tidd.ly is Awin's shortener: resolving it once reveals the real store
     # (e.g. Worten), so the row gets the right badge/red dot and a clean link.
     _GENERIC_SHORT = ("t.ly", "bit.ly", "tinyurl.com", "cutt.ly", "rb.gy", "is.gd",
@@ -3508,10 +3560,14 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
 
     def _other_collect(h, date="", name=""):
         found_amz = []
+        line_names = _line_deal_names(h) if busy else {}
         for u in re.findall(r'href="(https?://[^"]+)"', h or ""):
             u2 = html.unescape(u)
             if AMAZON_HOST_RE.search(u2) or CUSTOM_ASIN_RE.search(u2) or _OTHER_SKIP.search(u2):
                 continue
+            if busy and _NOT_A_DEAL.search(u2):
+                continue
+            link_name = line_names.get(u2) or name
             aw = 1 if _is_awin(u2) else 0
             # Affiliate / redirect wrappers (Awin ued=, tracker u=, coupon pages
             # url=, shortener?https://...) carry the store link inside: use the
@@ -3552,7 +3608,7 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
             wt_seen.add(u2)
             shop = shop or _shop_label(host)
             row = {"url": u2, "date": date, "shop": shop, "src": _CUR_SRC[0],
-                   "name": name or "Produto " + shop, "coupon": extract_coupon_code(h)}
+                   "name": link_name or "Produto " + shop, "coupon": extract_coupon_code(h)}
             if aw:
                 row["aw"] = 1
             if shop == "Worten":
@@ -3563,10 +3619,11 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
 
     posts: list[tuple[datetime | None, list[str]]] = []
     raw_to_src: dict[str, str] = {}    # raw url -> who published it (channel / site)
+    post_names: dict[str, str] = {}    # raw url -> product name written in the post
     src_names = tab_source_names()
     for channel in channels:
         _CUR_SRC[0] = "@" + channel
-        for post in get_telegram_link_posts(channel):
+        for post in get_telegram_link_posts(channel, BUSY_TG_TABS.get(state_key, 1)):
             dt_iso = post["dt"].isoformat() if post["dt"] else ""
             # Tracked non-Amazon stores go to their own transversal tabs.
             store_scan_text(post["html"], dt_iso, _post_text_name(post["html"]))
@@ -3574,6 +3631,9 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
             extra_amz = _other_collect(post["html"], dt_iso, _post_text_name(post["html"]))
             urls = extract_amazon_urls(post["html"])
             urls += [u for u in extra_amz if u not in urls]
+            if busy:
+                for u, n in _line_deal_names(post["html"]).items():
+                    post_names.setdefault(u, n.rsplit(" · ", 1)[0])
             if urls:
                 posts.append((post["dt"], urls))
                 for u in urls:
@@ -3616,7 +3676,7 @@ def scan_amazon_list(channels, web_pages, state_key, cleared, items_fn=None, exc
             log.error("Failed to fetch web page %s: %s", page, e)
     # Custom provider returns (url, date, coupon[, low]) tuples (chollo/dez/titas).
     raw_to_low: dict[str, bool] = {}
-    raw_to_name: dict[str, str] = {}   # name supplied by the source (for /dp/ASIN links)
+    raw_to_name: dict[str, str] = dict(post_names)   # name supplied by the source (for /dp/ASIN links)
     if items_fn:
         _CUR_TAB[0] = state_key
         _CUR_SRC[0] = src_names.get(state_key, "")
@@ -4019,6 +4079,7 @@ def generate_amazon_html() -> str:
   .wt-dot { display:inline-block; width:9px; height:9px; border-radius:50%;
     background:#e11d2e; margin-right:7px; vertical-align:middle; flex-shrink:0;
     box-shadow:0 0 6px rgba(225,29,46,.7); }
+  .wt-dot.sd-bg  { background:#eab308; box-shadow:0 0 6px rgba(234,179,8,.7); }
   .wt-dot.sd-ali { background:#f97316; box-shadow:0 0 6px rgba(249,115,22,.7); }
   .wt-dot.sd-pcc { background:#3b82f6; box-shadow:0 0 6px rgba(59,130,246,.7); }
   .wt-dot.sd-prz { background:#a855f7; box-shadow:0 0 6px rgba(168,85,247,.7); }
@@ -4103,6 +4164,7 @@ const TABS = [
   { id:"cdc",    label:"CdC",        src:"/data/cdc.json",          kind:"tg" },
   { id:"ee",     label:"EE",         src:"/data/ee.json",           kind:"tg" },
   { id:"bp",     label:"BP",         src:"/data/bp.json",           kind:"tg" },
+  { id:"dn",     label:"DN",         src:"/data/dn.json",           kind:"tg" },
   { id:"sa",     label:"SA",         src:"/data/sa.json",           kind:"tg" },
   { id:"cupoes", label:"Cupões",     src:"/data/cupoes.json",       kind:"tg" },
   { id:"f1",     label:"Blog",       src:"/data/f1.json",           kind:"tg" },
@@ -4278,7 +4340,7 @@ function asinOf(u){ const m = /:\/\/www\.amazon\.[^/]+\/(?:.*\/)?dp\/([A-Z0-9]{1
 function dateMs(l){ const t = Date.parse(l.date || ""); return isNaN(t) ? 0 : t; }
 const byNewest = (a, b) => dateMs(b) - dateMs(a);
 // Featured stores (shown on every tab): one dot colour each; Awin = any other store via Awin.
-const SHOP_DOTS = { "Worten":"sd-wt", "AliExpress":"sd-ali", "PCComponentes":"sd-pcc", "Prozis":"sd-prz" };
+const SHOP_DOTS = { "Worten":"sd-wt", "AliExpress":"sd-ali", "PCComponentes":"sd-pcc", "Prozis":"sd-prz", "Banggood":"sd-bg" };
 function shopDot(l){
   if (l.wt || l.shop === "Worten") return "sd-wt";
   return SHOP_DOTS[l.shop] || (l.aw ? "sd-aw" : "");
